@@ -310,6 +310,8 @@ EMAIL_USE_TLS = get_secret("EMAIL_USE_TLS", True, cast=bool)
 DEFAULT_FROM_EMAIL = get_secret("DEFAULT_FROM_EMAIL", "noreply@manageopd.local")
 # Where "Talk to us" enquiries from the Slot website are emailed.
 LEAD_NOTIFY_EMAIL = get_secret("LEAD_NOTIFY_EMAIL", "info@heykoala.ai")
+# Copied on each enquiry: one address, or several separated by commas. Empty for none.
+LEAD_NOTIFY_CC = [a.strip() for a in get_secret("LEAD_NOTIFY_CC", "invictronlife@gmail.com").split(",") if a.strip()]
 
 # Feature flags
 # NOTE: ENABLE_SRS_V03_AI_FIRST is reserved for a future AI-first pre-screening intake flow

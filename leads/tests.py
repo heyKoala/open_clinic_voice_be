@@ -14,6 +14,7 @@ VALID = {"name": "Dr. Rao", "email": "rao@hospital.example.com", "phone": "+91 9
 class TestLeadCreate:
     def test_saves_the_lead_and_emails_our_team(self, api_client, settings, mailoutbox):
         settings.LEAD_NOTIFY_EMAIL = "team@example.com"
+        settings.LEAD_NOTIFY_CC = ["copy@example.com"]
         res = api_client.post(URL, VALID, format="json")
         assert res.status_code == 201
         lead = Lead.objects.get()
@@ -22,6 +23,10 @@ class TestLeadCreate:
         )
         assert lead.notified is True
         assert len(mailoutbox) == 1 and mailoutbox[0].to == ["team@example.com"]
+        assert mailoutbox[0].cc == ["copy@example.com"]
+        assert mailoutbox[0].reply_to == ["rao@hospital.example.com"]
+        html, mimetype = mailoutbox[0].alternatives[0]
+        assert mimetype == "text/html" and "Rao Hospital" in html and "tel:+919876543210" in html
         assert "Rao Hospital" in mailoutbox[0].subject and "+91 98765 43210" in mailoutbox[0].body
 
     def test_the_hospital_is_optional(self, api_client):
@@ -50,7 +55,7 @@ class TestLeadCreate:
         assert not Lead.objects.exists()
 
     def test_a_failed_email_does_not_lose_the_lead(self, api_client):
-        with mock.patch("leads.views.send_mail", side_effect=OSError("smtp down")):
+        with mock.patch("leads.views.EmailMultiAlternatives.send", side_effect=OSError("smtp down")):
             res = api_client.post(URL, VALID, format="json")
         assert res.status_code == 201
         assert Lead.objects.get().notified is False
