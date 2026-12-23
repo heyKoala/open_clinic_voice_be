@@ -143,3 +143,65 @@ class TestBookedByFilter:
         assert sources("front_desk") == ["front_desk", "manual"]
         assert sources("phone") == ["phone"]
         assert sources("walk_in") == ["walk_in"]
+
+
+class TestChangeDoctor:
+    def _setup(self, clinic, status="scheduled"):
+        doc_a = Doctor.objects.create(clinic=clinic, full_name="A")
+        doc_b = Doctor.objects.create(clinic=clinic, full_name="B")
+        patient = Patient.objects.create(clinic=clinic, full_name="P", phone="+911111111111")
+        start = timezone.now().replace(second=0, microsecond=0)
+        appt = Appointment.objects.create(clinic=clinic, patient=patient, doctor=doc_a, starts_at=start,
+                                          ends_at=start + timedelta(minutes=15), reason="Checkup", status=status)
+        return doc_a, doc_b, patient, appt
+
+    def test_change_doctor_on_scheduled_appointment(self, receptionist_client, clinic):
+        _, doc_b, _, appt = self._setup(clinic)
+        res = receptionist_client.patch(f"/api/v1/appointments/{appt.id}/", {"doctor": doc_b.id}, format="json")
+        assert res.status_code == status.HTTP_200_OK, res.data
+        appt.refresh_from_db()
+        assert appt.doctor_id == doc_b.id
+        assert res.data["doctor_name"] == "B"
+
+    def test_checked_in_token_moves_to_end_of_new_doctors_queue(self, receptionist_client, clinic):
+        from queue_mgmt.models import QueueToken
+        from queue_mgmt.services import issue_queue_token
+        doc_a, doc_b, patient, appt = self._setup(clinic, status="checked_in")
+        today = timezone.localdate()
+        token = issue_queue_token(clinic=clinic, doctor=doc_a, patient=patient, appointment=appt, service_date=today)
+        other = Patient.objects.create(clinic=clinic, full_name="Q", phone="+912222222222")
+        issue_queue_token(clinic=clinic, doctor=doc_b, patient=other, service_date=today)
+
+        res = receptionist_client.patch(f"/api/v1/appointments/{appt.id}/", {"doctor": doc_b.id}, format="json")
+        assert res.status_code == status.HTTP_200_OK, res.data
+        token.refresh_from_db()
+        assert token.doctor_id == doc_b.id
+        assert token.token_number == 2
+        assert token.appointment_id == appt.id
+        assert QueueToken.objects.filter(doctor=doc_a).count() == 0
+
+    def test_cannot_change_doctor_during_consultation(self, receptionist_client, clinic):
+        from queue_mgmt.models import QueueToken
+        from queue_mgmt.services import issue_queue_token
+        doc_a, doc_b, patient, appt = self._setup(clinic, status="checked_in")
+        issue_queue_token(clinic=clinic, doctor=doc_a, patient=patient, appointment=appt,
+                          service_date=timezone.localdate(), status=QueueToken.Status.IN_CONSULTATION)
+        res = receptionist_client.patch(f"/api/v1/appointments/{appt.id}/", {"doctor": doc_b.id}, format="json")
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+        appt.refresh_from_db()
+        assert appt.doctor_id == doc_a.id
+
+    @pytest.mark.parametrize("closed", ["completed", "cancelled", "no_show"])
+    def test_cannot_change_doctor_on_closed_appointment(self, receptionist_client, clinic, closed):
+        doc_a, doc_b, _, appt = self._setup(clinic, status=closed)
+        res = receptionist_client.patch(f"/api/v1/appointments/{appt.id}/", {"doctor": doc_b.id}, format="json")
+        assert res.status_code == status.HTTP_400_BAD_REQUEST
+        appt.refresh_from_db()
+        assert appt.doctor_id == doc_a.id
+
+    def test_new_doctor_slot_must_be_free(self, receptionist_client, clinic):
+        _, doc_b, patient, appt = self._setup(clinic)
+        Appointment.objects.create(clinic=clinic, patient=patient, doctor=doc_b, starts_at=appt.starts_at,
+                                   ends_at=appt.ends_at, reason="Other")
+        res = receptionist_client.patch(f"/api/v1/appointments/{appt.id}/", {"doctor": doc_b.id}, format="json")
+        assert res.status_code == status.HTTP_400_BAD_REQUEST

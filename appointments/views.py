@@ -80,6 +80,58 @@ class AppointmentViewSet(ClinicScopedModelViewSet):
         log_data_change(instance, "create", request=self.request)
         return instance
 
+    # Statuses on which the front desk can hand the patient to another doctor.
+    DOCTOR_CHANGE_STATUSES = ("scheduled", "needs_reschedule", "checked_in")
+
+    def perform_update(self, serializer):
+        """A change of doctor keeps the booking at the same centre and, for a checked-in patient,
+        moves their queue token to the end of the new doctor's queue for that day."""
+        appointment = serializer.instance
+        new_doctor = serializer.validated_data.get("doctor")
+        if new_doctor is None or new_doctor.pk == appointment.doctor_id:
+            return super().perform_update(serializer)
+
+        from django.db import transaction
+        from rest_framework.exceptions import ValidationError
+        from queue_mgmt.models import QueueToken
+        from queue_mgmt.serializers import QueueTokenSerializer
+        from django.db.models import Max
+        from doctors.models import Doctor
+        from queue_mgmt.views import broadcast_queue_update
+
+        if self.request.user.role == "doctor":
+            raise ValidationError({"doctor": "Only the front desk can change an appointment's doctor."})
+        if appointment.status not in self.DOCTOR_CHANGE_STATUSES:
+            raise ValidationError({"doctor": f"The doctor can't be changed on a {appointment.get_status_display().lower()} appointment."})
+        if not new_doctor.is_active:
+            raise ValidationError({"doctor": "That doctor is no longer active."})
+        if new_doctor.clinic_id != appointment.clinic_id:
+            raise ValidationError({"doctor": "Choose a doctor at the same centre as this appointment."})
+
+        open_token = QueueToken.objects.filter(appointment=appointment).exclude(
+            status__in=[QueueToken.Status.COMPLETED, QueueToken.Status.SKIPPED]).first()
+        if open_token and open_token.status == QueueToken.Status.IN_CONSULTATION:
+            raise ValidationError({"doctor": "The patient is already in consultation with the doctor."})
+
+        old_doctor_id = appointment.doctor_id
+        with transaction.atomic():
+            instance = super().perform_update(serializer)
+            if open_token:
+                # The next number in the new doctor's queue for that day (lock as issue_queue_token does).
+                Doctor.objects.select_for_update().filter(pk=new_doctor.pk).first()
+                last = QueueToken.objects.filter(
+                    clinic=open_token.clinic_id, doctor=new_doctor, service_date=open_token.service_date,
+                ).aggregate(Max("token_number"))["token_number__max"] or 0
+                open_token.doctor = new_doctor
+                open_token.token_number = last + 1
+                open_token.save(update_fields=["doctor", "token_number", "updated_at"])
+
+        if open_token:
+            data = QueueTokenSerializer(open_token).data
+            broadcast_queue_update(old_doctor_id, "queue.updated", data)
+            broadcast_queue_update(new_doctor.pk, "queue.created", data)
+        return instance
+
     def get_queryset(self):
         queryset = super().get_queryset()
         # If the user is a doctor, restrict to their own appointments
